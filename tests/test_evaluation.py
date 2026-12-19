@@ -742,6 +742,7 @@ class ListeningScoreTests(unittest.TestCase):
             ("continue", ""), ("continue", "yes"), ("continue", 1), ("continue", 0),
             ("score", ""), ("score", "80"), ("score", True), ("score", 150),
             ("score", -1), ("score", float("nan")), ("score", float("inf")),
+            ("score", 10**309), ("score", -(10**309)),  # too large for a float
         ]  # fmt: skip
         for field, value in cases:
             with self.subTest(field=field, value=value):

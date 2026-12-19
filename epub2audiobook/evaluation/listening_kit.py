@@ -424,10 +424,11 @@ def _clean_clip(clip: object) -> dict:
     """
     out = dict(clip) if isinstance(clip, dict) else {}
     value = out.get("score")
+    # the range test alone rejects NaN and infinity, and unlike math.isfinite
+    # it cannot overflow on an integer too large for a float
     usable = (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
-        and math.isfinite(value)
         and 0 <= value <= 100
     )
     out["score"] = value if usable else None
