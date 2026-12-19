@@ -14,7 +14,7 @@ Usage:
     python -m epub2audiobook.evaluation.listening_kit build MANIFEST.json
         --out KIT_DIR --key KEY.json
     python -m epub2audiobook.evaluation.listening_kit score RATINGS.json
-        --key KEY.json [--json RESULTS.json]
+        --key KEY.json [--json RESULTS.json] [--allow-incomplete]
 
 MANIFEST.json:
     {"title": "...", "reference": "human", "engine": "kokoro",
@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from epub2audiobook.evaluation.hard_checks import CheckError, loudness
@@ -49,6 +50,17 @@ REPEAT_AFTER = (4, 8)
 # blind professional reference, and "keep listening" on 9 of 10 passages.
 TARGET_GAP = 10.0
 TARGET_CONTINUE = 0.9
+# Outcome rules (owner decision, 2026-12-19, fixed before any round-1b ratings
+# existed and before the key was opened; see
+# private-artifacts/listening/round1b_outcome_rules.md in the project folder).
+# Clear pass: mean engine-minus-reference gap no worse than PASS_MIN_MEAN_GAP
+# and "continue" on every distinct passage (9 of 9 in round 1b).
+# Clear fail: mean gap worse than FAIL_MEAN_GAP_BELOW, or FAIL_MIN_STOPS or
+# more "stop" on the engine. Anything else is inconclusive.
+PASS_MIN_MEAN_GAP = -3.0
+FAIL_MEAN_GAP_BELOW = -18.0
+FAIL_MIN_STOPS = 3
+CONFIDENCE = 0.95
 DIMENSIONS = (
     "pronunciation",
     "pacing and pauses",
@@ -237,34 +249,283 @@ def build(manifest_path: Path, out_dir: Path, key_path: Path) -> dict:
     return key
 
 
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) (continued fraction)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    if x > (a + 1.0) / (a + b + 2.0):  # converges faster on the other side
+        return 1.0 - _betainc(b, a, 1.0 - x)
+    front = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log1p(-x)
+    ) / a  # fmt: skip
+    tiny = 1e-300
+    c, d = 1.0, 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    f = d
+    for m in range(1, 500):
+        for numerator in (
+            m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)),
+            -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1)),
+        ):
+            d = 1.0 + numerator * d
+            d = 1.0 / (d if abs(d) > tiny else tiny)
+            c = 1.0 + numerator / c
+            c = c if abs(c) > tiny else tiny
+            f *= c * d
+        if abs(c * d - 1.0) < 1e-15:
+            break
+    return front * f
+
+
+def t_cdf(t: float, df: int) -> float:
+    """Cumulative probability of Student's t distribution.
+
+    Args:
+        t: The value to evaluate.
+        df: Degrees of freedom, at least 1.
+
+    Returns:
+        P(T <= t).
+    """
+    tail = 0.5 * _betainc(df / 2.0, 0.5, df / (df + t * t))
+    return 1.0 - tail if t >= 0 else tail
+
+
+def t_quantile(p: float, df: int) -> float:
+    """Inverse of ``t_cdf`` for the upper half, by bisection.
+
+    Args:
+        p: Cumulative probability, 0.5 <= p < 1.
+        df: Degrees of freedom, at least 1.
+
+    Returns:
+        The non-negative t with ``t_cdf(t, df) == p``.
+
+    Raises:
+        ValueError: If ``p`` or ``df`` is outside the supported range.
+    """
+    if not 0.5 <= p < 1.0 or df < 1:
+        raise ValueError("need 0.5 <= p < 1 and df >= 1")
+    lo, hi = 0.0, 1.0
+    while t_cdf(hi, df) < p:  # the quantile has no fixed ceiling
+        lo, hi = hi, hi * 2
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def binomial_lower_bound(
+    successes: int, n: int, confidence: float = CONFIDENCE
+) -> float:
+    """Exact (Clopper-Pearson) one-sided lower confidence bound of a rate.
+
+    The bound is the rate p at which seeing ``successes`` or more out of ``n``
+    has probability 1 - confidence. For n of n it is (1 - confidence)**(1/n).
+
+    Args:
+        successes: Number of successes observed.
+        n: Number of trials, at least 1.
+        confidence: One-sided confidence level.
+
+    Returns:
+        The lower bound of the success rate, between 0 and 1.
+
+    Raises:
+        ValueError: If the counts are inconsistent.
+    """
+    if not 0 <= successes <= n or n == 0:
+        raise ValueError("need 0 <= successes <= n and n > 0")
+    if successes == 0:
+        return 0.0
+    alpha = 1.0 - confidence
+
+    def at_least(p: float) -> float:
+        return sum(
+            math.comb(n, k) * p**k * (1 - p) ** (n - k) for k in range(successes, n + 1)
+        )
+
+    lo, hi = 0.0, 1.0
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if at_least(mid) < alpha:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def gap_statistics(gaps: list[float], confidence: float = CONFIDENCE) -> dict:
+    """Mean, sample standard deviation and two-sided t margin on the mean.
+
+    Args:
+        gaps: Engine-minus-reference gaps, one per distinct passage.
+        confidence: Two-sided confidence level of the margin.
+
+    Returns:
+        A dict with ``n``, ``mean``, ``sd``, ``margin`` and ``interval``;
+        values that need more data than given are None.
+    """
+    n = len(gaps)
+    if not n:
+        return {"n": 0, "mean": None, "sd": None, "margin": None, "interval": None}
+    mean = math.fsum(gaps) / n
+    if n < 2:
+        return {"n": 1, "mean": mean, "sd": None, "margin": None, "interval": None}
+    sd = statistics.stdev(gaps)
+    margin = t_quantile(1 - (1 - confidence) / 2, n - 1) * sd / math.sqrt(n)
+    return {
+        "n": n,
+        "mean": mean,
+        "sd": sd,
+        "margin": margin,
+        "interval": [mean - margin, mean + margin],
+    }
+
+
+def outcome(mean_gap: float | Fraction, engine_continue: int, passages: int) -> str:
+    """Classify a complete round by the owner's outcome rules (2026-12-19).
+
+    Args:
+        mean_gap: Unrounded mean engine-minus-reference gap. ``score`` passes
+            an exact fraction, so a mean that sits on a threshold is judged
+            as typed and not by binary rounding.
+        engine_continue: Distinct passages with "continue" on the engine.
+        passages: Distinct passages rated.
+
+    Returns:
+        "clear_pass", "clear_fail" or "inconclusive".
+    """
+    stops = passages - engine_continue
+    if mean_gap < FAIL_MEAN_GAP_BELOW or stops >= FAIL_MIN_STOPS:
+        return "clear_fail"
+    if mean_gap >= PASS_MIN_MEAN_GAP and engine_continue == passages:
+        return "clear_pass"
+    return "inconclusive"
+
+
+def _exact(x: float) -> Fraction:
+    """The decimal number as it was typed: 63.9 is 639/10, not its binary float."""
+    return Fraction(str(x))
+
+
+def _clean_clip(clip: object) -> dict:
+    """A clip's ratings with unusable values replaced by None.
+
+    Only a finite number from 0 to 100 is a score, and only true or false is
+    a continue-or-stop choice. Anything else (an empty string, a number as
+    text, a score out of range) must count as unrated, not as an answer.
+    """
+    out = dict(clip) if isinstance(clip, dict) else {}
+    value = out.get("score")
+    # the range test alone rejects NaN and infinity, and unlike math.isfinite
+    # it cannot overflow on an integer too large for a float
+    usable = (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= 100
+    )
+    out["score"] = value if usable else None
+    if not isinstance(out.get("continue"), bool):
+        out["continue"] = None
+    return out
+
+
+def missing_ratings(ratings: dict, key: dict) -> dict:
+    """List clips without a usable score or continue-or-stop choice.
+
+    Every clip of every panel counts, hidden repeat panels included.
+
+    Args:
+        ratings: The downloaded ratings.
+        key: The kit key.
+
+    Returns:
+        A dict with ``clips`` (panel, label and which fields are missing),
+        and the affected ``passages`` and ``repeat_panels``. Only ``clips``
+        is safe to show a listener who has not finished: the other two
+        reveal which panels are repeats and which passage a panel holds.
+    """
+    rated = {r["panel"]: r for r in ratings.get("panels") or []}
+    clips, passages, repeats = [], set(), set()
+    for kp in key["panels"]:
+        r = rated.get(kp["panel"]) or {}
+        for label in kp["clips"]:
+            c = _clean_clip((r.get("clips") or {}).get(label))
+            fields = [f for f in ("score", "continue") if c[f] is None]
+            if fields:
+                clips.append({"panel": kp["panel"], "label": label, "missing": fields})
+                if kp["repeat_of"] is None:
+                    passages.add(kp["passage"])
+                else:
+                    repeats.add(kp["panel"])
+    return {
+        "clips": clips,
+        "passages": sorted(passages),
+        "repeat_panels": sorted(repeats),
+    }
+
+
+def _round(x: float | None, digits: int = 2) -> float | None:
+    return None if x is None else round(x, digits)
+
+
 def score(ratings: dict, key: dict) -> dict:
-    """Join ratings with the key and summarize gaps, continuation and drift."""
+    """Join ratings with the key and summarize gaps, continuation and drift.
+
+    A round is complete only when every clip in every panel, the hidden
+    repeat panels included, has a score and a continue-or-stop choice. An
+    incomplete round is still summarized, but has no outcome and its
+    provisional targets are undetermined.
+    """
     if ratings.get("kit_id") != key["kit_id"]:
         raise ValueError("these ratings belong to a different kit")
     reference, engine = key.get("reference"), key.get("engine")
     by_panel = {p["panel"]: p for p in key["panels"]}
-    rated = {r["panel"]: r for r in ratings["panels"]}
+    rated = {r["panel"]: r for r in ratings.get("panels") or []}
+
+    def clips_of(panel_ratings: dict, panel_key: dict) -> dict:
+        # a null or absent clip entry, or an unusable value in one, counts
+        # as unrated, not as a crash or an answer
+        given = panel_ratings.get("clips") or {}
+        return {
+            cond: _clean_clip(given.get(label))
+            for label, cond in panel_key["clips"].items()
+        }
+
     per_passage: dict[str, dict] = {}
+    exact_gaps: list[Fraction] = []
     drift = []
     dims: dict[str, dict[str, list[int]]] = {}
     for n, kp in by_panel.items():
         r = rated.get(n)
         if r is None:
             continue
-        by_condition = {
-            cond: r["clips"].get(label, {}) for label, cond in kp["clips"].items()
-        }
+        by_condition = clips_of(r, kp)
         if kp["repeat_of"] is not None:
             first = rated.get(kp["repeat_of"])
             if first:
-                first_by = {
-                    cond: first["clips"].get(label, {})
-                    for label, cond in by_panel[kp["repeat_of"]]["clips"].items()
-                }
+                first_by = clips_of(first, by_panel[kp["repeat_of"]])
                 for cond, c in by_condition.items():
                     a, b = first_by.get(cond, {}).get("score"), c.get("score")
                     if a is not None and b is not None:
-                        drift.append({"condition": cond, "first": a, "repeat": b})
+                        drift.append(
+                            {
+                                "condition": cond,
+                                "first": a,
+                                "repeat": b,
+                                "abs_diff": abs(b - a),
+                                "passage": kp["passage"],
+                                "panel": n,
+                                "repeat_of": kp["repeat_of"],
+                            }
+                        )
             continue
         entry = {cond: c.get("score") for cond, c in by_condition.items()}
         entry["continue"] = {
@@ -274,7 +535,11 @@ def score(ratings: dict, key: dict) -> dict:
             cond: c.get("reason") for cond, c in by_condition.items() if c.get("reason")
         }
         if entry.get(reference) is not None and entry.get(engine) is not None:
-            entry["gap"] = entry[engine] - entry[reference]
+            # subtract the typed decimals: as floats 63.9 - 81.9 is not -18
+            gap = _exact(entry[engine]) - _exact(entry[reference])
+            exact_gaps.append(gap)
+            whole = isinstance(entry[engine], int) and isinstance(entry[reference], int)
+            entry["gap"] = int(gap) if whole else float(gap)
         per_passage[kp["passage"]] = entry
         for cond, c in by_condition.items():
             for d, v in (c.get("dims") or {}).items():
@@ -288,18 +553,81 @@ def score(ratings: dict, key: dict) -> dict:
     cont = [e["continue"].get(engine) for e in per_passage.values()]
     cont = [c for c in cont if c is not None]
     expected = {p["passage"] for p in key["panels"] if p["repeat_of"] is None}
+    absent = missing_ratings(ratings, key)
     missing = sorted(
-        pid
-        for pid in expected
-        if pid not in per_passage
-        or "gap" not in per_passage[pid]
-        or per_passage[pid]["continue"].get(engine) is None
+        set(absent["passages"])
+        | {
+            pid
+            for pid in expected
+            if pid not in per_passage
+            or "gap" not in per_passage[pid]
+            or per_passage[pid]["continue"].get(engine) is None
+        }
     )
-    complete = not missing
+    complete = not missing and not absent["repeat_panels"]
+    stats = gap_statistics(gaps)
+    exact_mean = sum(exact_gaps, Fraction(0)) / len(exact_gaps) if exact_gaps else None
+    n_cont = sum(1 for c in cont if c)
+    repeats_by_condition: dict[str, list[dict]] = {}
+    for d in drift:
+        repeats_by_condition.setdefault(d["condition"], []).append(
+            {k: v for k, v in d.items() if k != "condition"}
+        )
     summary = {
+        "kit_id": key["kit_id"],
         "passages_rated": len(per_passage),
         "complete": complete,
         "missing": missing,
+        "missing_repeat_panels": absent["repeat_panels"],
+        "missing_clips": absent["clips"],
+        "outcome": outcome(exact_mean, n_cont, len(cont))
+        if complete and exact_mean is not None and cont
+        else None,
+        # The outcome is decided on the exact mean of the typed scores (shown
+        # here as the nearest float); the rounded means further down are for
+        # reading and can sit on a threshold.
+        "outcome_basis": {
+            "mean_gap_exact": None if exact_mean is None else float(exact_mean),
+            "engine_stops": len(cont) - n_cont,
+            "passages": len(cont),
+        },
+        "outcome_rules": {
+            "decided": "owner decision 2026-12-19, before any ratings or key",
+            "clear_pass": f"mean gap >= {PASS_MIN_MEAN_GAP:g} and continue on every "
+            "distinct passage",
+            "clear_fail": f"mean gap < {FAIL_MEAN_GAP_BELOW:g} or at least "
+            f"{FAIL_MIN_STOPS} stops on the engine",
+            "inconclusive": "anything else",
+        },
+        "gap_statistics": {
+            "per_passage": {
+                pid: e["gap"] for pid, e in sorted(per_passage.items()) if "gap" in e
+            },
+            "n": stats["n"],
+            "mean": _round(stats["mean"]),
+            "sd": _round(stats["sd"]),
+            "margin_95": _round(stats["margin"]),
+            "interval_95": [_round(x) for x in stats["interval"]]
+            if stats["interval"]
+            else None,
+            "method": "Student t, n-1 degrees of freedom, distinct passages only",
+        },
+        "engine_continuation": {
+            "continue": n_cont,
+            "n": len(cont),
+            "rate": _round(n_cont / len(cont), 3) if cont else None,
+            "lower_bound_95": _round(binomial_lower_bound(n_cont, len(cont)), 3)
+            if cont
+            else None,
+            "method": "exact (Clopper-Pearson) one-sided 95% lower bound",
+        },
+        "repeat_check": {
+            "by_condition": repeats_by_condition,
+            "note": (
+                "Two hidden repeat panels check for gross inconsistency only; "
+                "they cannot measure this listener's spread."
+            ),
+        },
         "mean_score": {
             c: mean(e.get(c) for e in per_passage.values()) for c in key["conditions"]
         },
@@ -342,6 +670,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("ratings", type=Path)
     s.add_argument("--key", type=Path, required=True)
     s.add_argument("--json", type=Path)
+    s.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="summarize a ratings file with missing clips; no outcome is given and "
+        "results are revealed, so use it only when the listener will not rate again",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
@@ -356,7 +690,27 @@ def main(argv: list[str] | None = None) -> int:
     except (CheckError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(result["summary"], indent=1))
+    summary = result["summary"]
+    # Refuse only when clips are unrated. A kit without a reference-engine
+    # pair is never "complete" but has nothing left to rate. The message names
+    # panel numbers and clip labels only, as the listener sees them: passage
+    # ids and the word "repeat" would unblind a round that is not finished.
+    if summary["missing_clips"] and not args.allow_incomplete:
+        names = {"score": "score", "continue": "Continue or Stop"}
+        clips = "; ".join(
+            f"panel {c['panel']} clip {c['label']} "
+            f"({' and '.join(names[f] for f in c['missing'])})"
+            for c in summary["missing_clips"]
+        )
+        print(
+            f"error: incomplete ratings: missing or unusable {clips}. "
+            "Every clip needs a score from 0 to 100 and Continue or Stop. "
+            "--allow-incomplete summarizes anyway, without an outcome, and "
+            "reveals results: use it only when the listener will not rate again.",
+            file=sys.stderr,
+        )
+        return 2
+    print(json.dumps(summary, indent=1))
     if args.json:
         args.json.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     return 0
