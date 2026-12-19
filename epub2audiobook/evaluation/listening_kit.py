@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from epub2audiobook.evaluation.hard_checks import CheckError, loudness
@@ -308,7 +309,9 @@ def t_quantile(p: float, df: int) -> float:
     """
     if not 0.5 <= p < 1.0 or df < 1:
         raise ValueError("need 0.5 <= p < 1 and df >= 1")
-    lo, hi = 0.0, 1e6
+    lo, hi = 0.0, 1.0
+    while t_cdf(hi, df) < p:  # the quantile has no fixed ceiling
+        lo, hi = hi, hi * 2
     for _ in range(200):
         mid = (lo + hi) / 2
         if t_cdf(mid, df) < p:
@@ -386,11 +389,13 @@ def gap_statistics(gaps: list[float], confidence: float = CONFIDENCE) -> dict:
     }
 
 
-def outcome(mean_gap: float, engine_continue: int, passages: int) -> str:
+def outcome(mean_gap: float | Fraction, engine_continue: int, passages: int) -> str:
     """Classify a complete round by the owner's outcome rules (2026-12-19).
 
     Args:
-        mean_gap: Unrounded mean engine-minus-reference gap.
+        mean_gap: Unrounded mean engine-minus-reference gap. ``score`` passes
+            an exact fraction, so a mean that sits on a threshold is judged
+            as typed and not by binary rounding.
         engine_continue: Distinct passages with "continue" on the engine.
         passages: Distinct passages rated.
 
@@ -405,8 +410,34 @@ def outcome(mean_gap: float, engine_continue: int, passages: int) -> str:
     return "inconclusive"
 
 
+def _exact(x: float) -> Fraction:
+    """The decimal number as it was typed: 63.9 is 639/10, not its binary float."""
+    return Fraction(str(x))
+
+
+def _clean_clip(clip: object) -> dict:
+    """A clip's ratings with unusable values replaced by None.
+
+    Only a finite number from 0 to 100 is a score, and only true or false is
+    a continue-or-stop choice. Anything else (an empty string, a number as
+    text, a score out of range) must count as unrated, not as an answer.
+    """
+    out = dict(clip) if isinstance(clip, dict) else {}
+    value = out.get("score")
+    usable = (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 100
+    )
+    out["score"] = value if usable else None
+    if not isinstance(out.get("continue"), bool):
+        out["continue"] = None
+    return out
+
+
 def missing_ratings(ratings: dict, key: dict) -> dict:
-    """List clips without a score or a continue-or-stop choice.
+    """List clips without a usable score or continue-or-stop choice.
 
     Every clip of every panel counts, hidden repeat panels included.
 
@@ -425,8 +456,8 @@ def missing_ratings(ratings: dict, key: dict) -> dict:
     for kp in key["panels"]:
         r = rated.get(kp["panel"]) or {}
         for label in kp["clips"]:
-            c = (r.get("clips") or {}).get(label) or {}
-            fields = [f for f in ("score", "continue") if c.get(f) is None]
+            c = _clean_clip((r.get("clips") or {}).get(label))
+            fields = [f for f in ("score", "continue") if c[f] is None]
             if fields:
                 clips.append({"panel": kp["panel"], "label": label, "missing": fields})
                 if kp["repeat_of"] is None:
@@ -459,13 +490,16 @@ def score(ratings: dict, key: dict) -> dict:
     rated = {r["panel"]: r for r in ratings.get("panels") or []}
 
     def clips_of(panel_ratings: dict, panel_key: dict) -> dict:
-        # a null or absent clip entry counts as unrated, not as a crash
+        # a null or absent clip entry, or an unusable value in one, counts
+        # as unrated, not as a crash or an answer
         given = panel_ratings.get("clips") or {}
         return {
-            cond: given.get(label) or {} for label, cond in panel_key["clips"].items()
+            cond: _clean_clip(given.get(label))
+            for label, cond in panel_key["clips"].items()
         }
 
     per_passage: dict[str, dict] = {}
+    exact_gaps: list[Fraction] = []
     drift = []
     dims: dict[str, dict[str, list[int]]] = {}
     for n, kp in by_panel.items():
@@ -500,7 +534,11 @@ def score(ratings: dict, key: dict) -> dict:
             cond: c.get("reason") for cond, c in by_condition.items() if c.get("reason")
         }
         if entry.get(reference) is not None and entry.get(engine) is not None:
-            entry["gap"] = entry[engine] - entry[reference]
+            # subtract the typed decimals: as floats 63.9 - 81.9 is not -18
+            gap = _exact(entry[engine]) - _exact(entry[reference])
+            exact_gaps.append(gap)
+            whole = isinstance(entry[engine], int) and isinstance(entry[reference], int)
+            entry["gap"] = int(gap) if whole else float(gap)
         per_passage[kp["passage"]] = entry
         for cond, c in by_condition.items():
             for d, v in (c.get("dims") or {}).items():
@@ -527,6 +565,7 @@ def score(ratings: dict, key: dict) -> dict:
     )
     complete = not missing and not absent["repeat_panels"]
     stats = gap_statistics(gaps)
+    exact_mean = sum(exact_gaps, Fraction(0)) / len(exact_gaps) if exact_gaps else None
     n_cont = sum(1 for c in cont if c)
     repeats_by_condition: dict[str, list[dict]] = {}
     for d in drift:
@@ -540,13 +579,14 @@ def score(ratings: dict, key: dict) -> dict:
         "missing": missing,
         "missing_repeat_panels": absent["repeat_panels"],
         "missing_clips": absent["clips"],
-        "outcome": outcome(stats["mean"], n_cont, len(cont))
-        if complete and stats["mean"] is not None and cont
+        "outcome": outcome(exact_mean, n_cont, len(cont))
+        if complete and exact_mean is not None and cont
         else None,
-        # The outcome is decided on these unrounded values; the rounded means
-        # further down are for reading and can sit on a threshold.
+        # The outcome is decided on the exact mean of the typed scores (shown
+        # here as the nearest float); the rounded means further down are for
+        # reading and can sit on a threshold.
         "outcome_basis": {
-            "mean_gap_exact": stats["mean"],
+            "mean_gap_exact": None if exact_mean is None else float(exact_mean),
             "engine_stops": len(cont) - n_cont,
             "passages": len(cont),
         },
@@ -662,8 +702,8 @@ def main(argv: list[str] | None = None) -> int:
             for c in summary["missing_clips"]
         )
         print(
-            f"error: incomplete ratings: missing {clips}. "
-            "Every clip needs a score and Continue or Stop. "
+            f"error: incomplete ratings: missing or unusable {clips}. "
+            "Every clip needs a score from 0 to 100 and Continue or Stop. "
             "--allow-incomplete summarizes anyway, without an outcome, and "
             "reveals results: use it only when the listener will not rate again.",
             file=sys.stderr,

@@ -730,6 +730,83 @@ class ListeningScoreTests(unittest.TestCase):
             with self.subTest(p=p, df=df), self.assertRaises(ValueError):
                 listening_kit.t_quantile(p, df)
 
+    def _set(self, ratings: dict, panel: int, label: str, field: str, value) -> dict:
+        for p in ratings["panels"]:
+            if p["panel"] == panel:
+                p["clips"][label][field] = value
+        return ratings
+
+    def test_unusable_values_count_as_missing(self):
+        # only a number from 0 to 100 is a score, only true or false a choice
+        cases = [
+            ("continue", ""), ("continue", "yes"), ("continue", 1), ("continue", 0),
+            ("score", ""), ("score", "80"), ("score", True), ("score", 150),
+            ("score", -1), ("score", float("nan")), ("score", float("inf")),
+        ]  # fmt: skip
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                ratings = self._set(
+                    _invented_ratings(self.key, [5] * 9), 1, "C", field, value
+                )
+                s = listening_kit.score(ratings, self.key)["summary"]
+                self.assertFalse(s["complete"])
+                self.assertIsNone(s["outcome"])
+                self.assertEqual(
+                    s["missing_clips"], [{"panel": 1, "label": "C", "missing": [field]}]
+                )
+                code, out, err = self._cli(ratings)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("panel 1 clip C", err)
+                self.assertNotIn("P01", err)
+
+    def test_unusable_value_in_a_repeat_panel_is_not_scored(self):
+        repeat = next(p for p in self.key["panels"] if p["repeat_of"])
+        label = next(iter(repeat["clips"]))
+        ratings = self._set(
+            _invented_ratings(self.key, [5] * 9), repeat["panel"], label, "score", "80"
+        )
+        s = listening_kit.score(ratings, self.key)["summary"]
+        self.assertFalse(s["complete"])
+        self.assertEqual(s["missing_repeat_panels"], [repeat["panel"]])
+        self.assertEqual(len(s["repeat_drift"]), 5)  # six repeat clips, one unusable
+
+    def _decimal_ratings(self, reference: float, engine: float) -> dict:
+        ratings = _invented_ratings(self.key, [0] * 9)
+        scores = {"human": reference, "kokoro": engine}
+        for kp, rp in zip(self.key["panels"], ratings["panels"]):
+            for label, cond in kp["clips"].items():
+                if cond in scores:
+                    rp["clips"][label]["score"] = scores[cond]
+        return ratings
+
+    def test_decimal_scores_are_compared_exactly_at_the_thresholds(self):
+        # in binary floating point 63.9 - 81.9 is just below -18 and
+        # 63.9 - 66.9 just below -3; the typed decimals are exactly -18 and -3
+        self.assertLess(63.9 - 81.9, -18)
+        self.assertLess(63.9 - 66.9, -3)
+        for reference, gap, expected in [
+            (81.9, -18.0, "inconclusive"),  # exactly -18 is not a fail
+            (66.9, -3.0, "clear_pass"),  # exactly -3 passes with 9 of 9
+            (82.0, -18.1, "clear_fail"),
+            (67.0, -3.1, "inconclusive"),
+        ]:
+            with self.subTest(reference=reference):
+                ratings = self._decimal_ratings(reference, 63.9)
+                s = listening_kit.score(ratings, self.key)["summary"]
+                self.assertTrue(s["complete"])
+                self.assertEqual(s["outcome"], expected)
+                self.assertEqual(s["gap_statistics"]["per_passage"]["P01"], gap)
+                self.assertEqual(s["outcome_basis"]["mean_gap_exact"], gap)
+
+    def test_t_quantile_reaches_far_into_the_tail(self):
+        # with one degree of freedom the quantile is tan(pi * (p - 0.5))
+        for p in (0.975, 0.999999, 0.9999999, 0.999999999):
+            with self.subTest(p=p):
+                exact = math.tan(math.pi * (p - 0.5))
+                self.assertAlmostEqual(
+                    listening_kit.t_quantile(p, 1) / exact, 1.0, places=5
+                )
+
     def test_complete_round_is_accepted_by_the_command_line(self):
         code, out, _ = self._cli(_invented_ratings(self.key, [5] * 9))
         self.assertEqual(code, 0)
