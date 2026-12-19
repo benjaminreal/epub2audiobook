@@ -280,13 +280,34 @@ def _betainc(a: float, b: float, x: float) -> float:
 
 
 def t_cdf(t: float, df: int) -> float:
-    """Cumulative probability of Student's t distribution."""
+    """Cumulative probability of Student's t distribution.
+
+    Args:
+        t: The value to evaluate.
+        df: Degrees of freedom, at least 1.
+
+    Returns:
+        P(T <= t).
+    """
     tail = 0.5 * _betainc(df / 2.0, 0.5, df / (df + t * t))
     return 1.0 - tail if t >= 0 else tail
 
 
 def t_quantile(p: float, df: int) -> float:
-    """Inverse of ``t_cdf`` for 0.5 <= p < 1, by bisection."""
+    """Inverse of ``t_cdf`` for the upper half, by bisection.
+
+    Args:
+        p: Cumulative probability, 0.5 <= p < 1.
+        df: Degrees of freedom, at least 1.
+
+    Returns:
+        The non-negative t with ``t_cdf(t, df) == p``.
+
+    Raises:
+        ValueError: If ``p`` or ``df`` is outside the supported range.
+    """
+    if not 0.5 <= p < 1.0 or df < 1:
+        raise ValueError("need 0.5 <= p < 1 and df >= 1")
     lo, hi = 0.0, 1e6
     for _ in range(200):
         mid = (lo + hi) / 2
@@ -304,6 +325,17 @@ def binomial_lower_bound(
 
     The bound is the rate p at which seeing ``successes`` or more out of ``n``
     has probability 1 - confidence. For n of n it is (1 - confidence)**(1/n).
+
+    Args:
+        successes: Number of successes observed.
+        n: Number of trials, at least 1.
+        confidence: One-sided confidence level.
+
+    Returns:
+        The lower bound of the success rate, between 0 and 1.
+
+    Raises:
+        ValueError: If the counts are inconsistent.
     """
     if not 0 <= successes <= n or n == 0:
         raise ValueError("need 0 <= successes <= n and n > 0")
@@ -327,7 +359,16 @@ def binomial_lower_bound(
 
 
 def gap_statistics(gaps: list[float], confidence: float = CONFIDENCE) -> dict:
-    """Mean, sample standard deviation and two-sided t margin on the mean."""
+    """Mean, sample standard deviation and two-sided t margin on the mean.
+
+    Args:
+        gaps: Engine-minus-reference gaps, one per distinct passage.
+        confidence: Two-sided confidence level of the margin.
+
+    Returns:
+        A dict with ``n``, ``mean``, ``sd``, ``margin`` and ``interval``;
+        values that need more data than given are None.
+    """
     n = len(gaps)
     if not n:
         return {"n": 0, "mean": None, "sd": None, "margin": None, "interval": None}
@@ -346,7 +387,16 @@ def gap_statistics(gaps: list[float], confidence: float = CONFIDENCE) -> dict:
 
 
 def outcome(mean_gap: float, engine_continue: int, passages: int) -> str:
-    """Classify a complete round by the owner's outcome rules (2026-12-19)."""
+    """Classify a complete round by the owner's outcome rules (2026-12-19).
+
+    Args:
+        mean_gap: Unrounded mean engine-minus-reference gap.
+        engine_continue: Distinct passages with "continue" on the engine.
+        passages: Distinct passages rated.
+
+    Returns:
+        "clear_pass", "clear_fail" or "inconclusive".
+    """
     stops = passages - engine_continue
     if mean_gap < FAIL_MEAN_GAP_BELOW or stops >= FAIL_MIN_STOPS:
         return "clear_fail"
@@ -359,15 +409,26 @@ def missing_ratings(ratings: dict, key: dict) -> dict:
     """List clips without a score or a continue-or-stop choice.
 
     Every clip of every panel counts, hidden repeat panels included.
+
+    Args:
+        ratings: The downloaded ratings.
+        key: The kit key.
+
+    Returns:
+        A dict with ``clips`` (panel, label and which fields are missing),
+        and the affected ``passages`` and ``repeat_panels``. Only ``clips``
+        is safe to show a listener who has not finished: the other two
+        reveal which panels are repeats and which passage a panel holds.
     """
-    rated = {r["panel"]: r for r in ratings.get("panels", [])}
+    rated = {r["panel"]: r for r in ratings.get("panels") or []}
     clips, passages, repeats = [], set(), set()
     for kp in key["panels"]:
         r = rated.get(kp["panel"]) or {}
         for label in kp["clips"]:
             c = (r.get("clips") or {}).get(label) or {}
-            if c.get("score") is None or c.get("continue") is None:
-                clips.append({"panel": kp["panel"], "label": label})
+            fields = [f for f in ("score", "continue") if c.get(f) is None]
+            if fields:
+                clips.append({"panel": kp["panel"], "label": label, "missing": fields})
                 if kp["repeat_of"] is None:
                     passages.add(kp["passage"])
                 else:
@@ -395,7 +456,15 @@ def score(ratings: dict, key: dict) -> dict:
         raise ValueError("these ratings belong to a different kit")
     reference, engine = key.get("reference"), key.get("engine")
     by_panel = {p["panel"]: p for p in key["panels"]}
-    rated = {r["panel"]: r for r in ratings["panels"]}
+    rated = {r["panel"]: r for r in ratings.get("panels") or []}
+
+    def clips_of(panel_ratings: dict, panel_key: dict) -> dict:
+        # a null or absent clip entry counts as unrated, not as a crash
+        given = panel_ratings.get("clips") or {}
+        return {
+            cond: given.get(label) or {} for label, cond in panel_key["clips"].items()
+        }
+
     per_passage: dict[str, dict] = {}
     drift = []
     dims: dict[str, dict[str, list[int]]] = {}
@@ -403,16 +472,11 @@ def score(ratings: dict, key: dict) -> dict:
         r = rated.get(n)
         if r is None:
             continue
-        by_condition = {
-            cond: r["clips"].get(label, {}) for label, cond in kp["clips"].items()
-        }
+        by_condition = clips_of(r, kp)
         if kp["repeat_of"] is not None:
             first = rated.get(kp["repeat_of"])
             if first:
-                first_by = {
-                    cond: first["clips"].get(label, {})
-                    for label, cond in by_panel[kp["repeat_of"]]["clips"].items()
-                }
+                first_by = clips_of(first, by_panel[kp["repeat_of"]])
                 for cond, c in by_condition.items():
                     a, b = first_by.get(cond, {}).get("score"), c.get("score")
                     if a is not None and b is not None:
@@ -464,9 +528,9 @@ def score(ratings: dict, key: dict) -> dict:
     complete = not missing and not absent["repeat_panels"]
     stats = gap_statistics(gaps)
     n_cont = sum(1 for c in cont if c)
-    by_condition: dict[str, list[dict]] = {}
+    repeats_by_condition: dict[str, list[dict]] = {}
     for d in drift:
-        by_condition.setdefault(d["condition"], []).append(
+        repeats_by_condition.setdefault(d["condition"], []).append(
             {k: v for k, v in d.items() if k != "condition"}
         )
     summary = {
@@ -479,6 +543,13 @@ def score(ratings: dict, key: dict) -> dict:
         "outcome": outcome(stats["mean"], n_cont, len(cont))
         if complete and stats["mean"] is not None and cont
         else None,
+        # The outcome is decided on these unrounded values; the rounded means
+        # further down are for reading and can sit on a threshold.
+        "outcome_basis": {
+            "mean_gap_exact": stats["mean"],
+            "engine_stops": len(cont) - n_cont,
+            "passages": len(cont),
+        },
         "outcome_rules": {
             "decided": "owner decision 2026-12-19, before any ratings or key",
             "clear_pass": f"mean gap >= {PASS_MIN_MEAN_GAP:g} and continue on every "
@@ -510,7 +581,7 @@ def score(ratings: dict, key: dict) -> dict:
             "method": "exact (Clopper-Pearson) one-sided 95% lower bound",
         },
         "repeat_check": {
-            "by_condition": by_condition,
+            "by_condition": repeats_by_condition,
             "note": (
                 "Two hidden repeat panels check for gross inconsistency only; "
                 "they cannot measure this listener's spread."
@@ -561,7 +632,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument(
         "--allow-incomplete",
         action="store_true",
-        help="summarize a ratings file with missing clips (no outcome is given)",
+        help="summarize a ratings file with missing clips; no outcome is given and "
+        "results are revealed, so use it only when the listener will not rate again",
     )
     args = parser.parse_args(argv)
     try:
@@ -578,21 +650,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     summary = result["summary"]
-    if not summary["complete"] and not args.allow_incomplete:
-        parts = []
-        if summary["missing"]:
-            parts.append("passages " + ", ".join(summary["missing"]))
-        if summary["missing_repeat_panels"]:
-            parts.append(
-                "repeat panels " + ", ".join(map(str, summary["missing_repeat_panels"]))
-            )
-        clips = ", ".join(
-            f"panel {c['panel']} clip {c['label']}" for c in summary["missing_clips"]
+    # Refuse only when clips are unrated. A kit without a reference-engine
+    # pair is never "complete" but has nothing left to rate. The message names
+    # panel numbers and clip labels only, as the listener sees them: passage
+    # ids and the word "repeat" would unblind a round that is not finished.
+    if summary["missing_clips"] and not args.allow_incomplete:
+        names = {"score": "score", "continue": "Continue or Stop"}
+        clips = "; ".join(
+            f"panel {c['panel']} clip {c['label']} "
+            f"({' and '.join(names[f] for f in c['missing'])})"
+            for c in summary["missing_clips"]
         )
         print(
-            f"error: incomplete ratings: missing {'; '.join(parts)} ({clips}). "
-            "Every clip needs a score and Continue or Stop; "
-            "use --allow-incomplete to summarize anyway (no outcome).",
+            f"error: incomplete ratings: missing {clips}. "
+            "Every clip needs a score and Continue or Stop. "
+            "--allow-incomplete summarizes anyway, without an outcome, and "
+            "reveals results: use it only when the listener will not rate again.",
             file=sys.stderr,
         )
         return 2

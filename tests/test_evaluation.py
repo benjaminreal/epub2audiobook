@@ -635,13 +635,16 @@ class ListeningScoreTests(unittest.TestCase):
         self.assertFalse(s["complete"])
         self.assertEqual(s["missing"], ["P03"])
         self.assertEqual(s["missing_repeat_panels"], [])
-        self.assertEqual(s["missing_clips"], [{"panel": 3, "label": "B"}])
+        self.assertEqual(
+            s["missing_clips"], [{"panel": 3, "label": "B", "missing": ["score"]}]
+        )
         self.assertIsNone(s["outcome"])
         code, out, err = self._cli(ratings)
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
-        self.assertIn("passages P03", err)
-        self.assertIn("panel 3 clip B", err)
+        self.assertIn("panel 3 clip B (score)", err)
+        # the listener may rate again: no passage id in the message
+        self.assertNotIn("P03", err)
 
     def test_missing_clip_in_a_repeat_panel(self):
         repeat = next(p for p in self.key["panels"] if p["repeat_of"])
@@ -656,7 +659,12 @@ class ListeningScoreTests(unittest.TestCase):
         self.assertIsNone(s["outcome"])
         code, out, err = self._cli(ratings)
         self.assertEqual(code, 2)
-        self.assertIn(f"repeat panels {repeat['panel']}", err)
+        self.assertIn(
+            f"panel {repeat['panel']} clip {label} (Continue or Stop)", err
+        )
+        # nothing in the message may tell the listener which panel is a repeat
+        self.assertNotIn("repeat", err.lower())
+        self.assertNotIn(repeat["passage"], err)
 
     def test_missing_panel_entirely_is_incomplete(self):
         ratings = _invented_ratings(self.key, [0] * 9)
@@ -674,6 +682,53 @@ class ListeningScoreTests(unittest.TestCase):
         self.assertIsNone(s["outcome"])
         self.assertIsNone(s["provisional_targets"]["gap_met"])
         self.assertEqual(s["kit_id"], "feedbeef")
+
+    def test_null_or_absent_clip_entries_are_incomplete_not_a_crash(self):
+        ratings = _invented_ratings(self.key, [0] * 9)
+        ratings["panels"][2]["clips"]["B"] = None
+        del ratings["panels"][6]["clips"]
+        s = listening_kit.score(ratings, self.key)["summary"]
+        self.assertFalse(s["complete"])
+        self.assertIn(
+            {"panel": 3, "label": "B", "missing": ["score", "continue"]},
+            s["missing_clips"],
+        )
+        code, _, err = self._cli(ratings)
+        self.assertEqual(code, 2)
+        self.assertIn("panel 3 clip B (score and Continue or Stop)", err)
+        self.assertIn("panel 7 clip A", err)
+
+    def test_kit_without_a_reference_engine_pair_is_still_summarized(self):
+        # nothing is unrated, so the command line must not refuse the file
+        self.key.pop("reference")
+        self.key.pop("engine")
+        ratings = _invented_ratings(self.key, [0] * 9)
+        code, out, err = self._cli(ratings)
+        self.assertEqual((code, err), (0, ""))
+        s = json.loads(out)
+        self.assertEqual(s["missing_clips"], [])
+        self.assertFalse(s["complete"])
+        self.assertIsNone(s["outcome"])
+        self.assertEqual(s["mean_score"]["human"], 80.0)
+
+    def test_outcome_is_explained_by_the_unrounded_mean(self):
+        # 30 passages, gaps summing to -91: mean -3.0333 prints as -3.0 at one
+        # decimal, yet it is below the pass threshold of -3
+        key = _invented_key(30)
+        gaps = [-3] * 29 + [-4]
+        s = listening_kit.score(_invented_ratings(key, gaps), key)["summary"]
+        self.assertTrue(s["complete"])
+        self.assertEqual(s["mean_gap"], -3.0)
+        self.assertEqual(s["outcome"], "inconclusive")
+        basis = s["outcome_basis"]
+        self.assertLess(basis["mean_gap_exact"], listening_kit.PASS_MIN_MEAN_GAP)
+        self.assertAlmostEqual(basis["mean_gap_exact"], -91 / 30, places=12)
+        self.assertEqual((basis["engine_stops"], basis["passages"]), (0, 30))
+
+    def test_t_quantile_refuses_values_it_cannot_compute(self):
+        for p, df in [(0.4, 8), (1.0, 8), (0.975, 0)]:
+            with self.subTest(p=p, df=df), self.assertRaises(ValueError):
+                listening_kit.t_quantile(p, df)
 
     def test_complete_round_is_accepted_by_the_command_line(self):
         code, out, _ = self._cli(_invented_ratings(self.key, [5] * 9))
